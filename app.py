@@ -6,11 +6,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 st.set_page_config(page_title="اسکنر آربیتراژ مثلثی", layout="wide")
 st.title("اسکنر آربیتراژ مثلثی")
-st.caption("فقط آربیتراژ مثلثی درون هر صرافی؛ بدون معامله یا انتقال خودکار.")
+st.caption("بررسی خودکار مسیرهای مثلثی با تومان و تتر، فقط درون هر صرافی.")
 
-TIMEOUT = 12
+TIMEOUT = 15
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-MAX_BOOKS = 50
+MAX_BOOKS = 60
 
 QUOTES = [
     "USDT", "USDC", "IRT", "IRR", "TMN", "BTC",
@@ -20,16 +20,19 @@ QUOTES = [
 
 
 def get_json(url, params=None):
-    r = requests.get(
-        url, params=params, headers=HEADERS, timeout=TIMEOUT
+    response = requests.get(
+        url,
+        params=params,
+        headers=HEADERS,
+        timeout=TIMEOUT
     )
-    r.raise_for_status()
-    return r.json()
+    response.raise_for_status()
+    return response.json()
 
 
-def number(x):
+def number(value):
     try:
-        return float(x)
+        return float(value)
     except (TypeError, ValueError):
         return 0.0
 
@@ -43,10 +46,16 @@ def normalize_levels(items):
     for item in items:
         try:
             if isinstance(item, dict):
-                price = item.get("price", item.get("rate"))
+                price = item.get(
+                    "price",
+                    item.get("rate", item.get("p"))
+                )
                 qty = item.get(
                     "quantity",
-                    item.get("amount", item.get("volume", item.get("size")))
+                    item.get(
+                        "amount",
+                        item.get("volume", item.get("size", item.get("q")))
+                    )
                 )
             else:
                 price, qty = item[0], item[1]
@@ -81,29 +90,55 @@ def split_pair(symbol, base=None, quote=None):
     return None, None
 
 
+def unwrap_book(data):
+    if not isinstance(data, dict):
+        return {}
+
+    current = data
+
+    for _ in range(4):
+        if any(
+            key in current
+            for key in ("bids", "asks", "bid", "ask", "buy", "sell")
+        ):
+            return current
+
+        found = False
+
+        for key in ("data", "result", "tick", "book", "orderbook"):
+            value = current.get(key)
+
+            if isinstance(value, dict):
+                current = value
+                found = True
+                break
+
+        if not found:
+            break
+
+    return current
+
+
 def parse_book(data):
+    data = unwrap_book(data)
+
     if not isinstance(data, dict):
         return [], []
 
-    if isinstance(data.get("data"), dict):
-        data = data["data"]
-
-    if isinstance(data.get("result"), dict):
-        data = data["result"]
-
-    # بعضی APIها دفتر سفارش را داخل یک کلید می‌گذارند
-    if not any(k in data for k in (
-        "bids", "asks", "bid", "ask", "buy", "sell"
-    )):
-        values = [v for v in data.values() if isinstance(v, dict)]
-        if len(values) == 1:
-            data = values[0]
-
     bids = data.get(
-        "bids", data.get("bid", data.get("buy", data.get("buy_orders", [])))
+        "bids",
+        data.get(
+            "bid",
+            data.get("buy", data.get("buy_orders", []))
+        )
     )
+
     asks = data.get(
-        "asks", data.get("ask", data.get("sell", data.get("sell_orders", [])))
+        "asks",
+        data.get(
+            "ask",
+            data.get("sell", data.get("sell_orders", []))
+        )
     )
 
     if isinstance(bids, dict):
@@ -128,8 +163,8 @@ def add_book(storage, symbol, data, base=None, quote=None):
 
     storage[(base, quote)] = {
         "pair": (base, quote),
-        "bids": sorted(bids, reverse=True),
-        "asks": sorted(asks),
+        "bids": sorted(bids, key=lambda x: x[0], reverse=True),
+        "asks": sorted(asks, key=lambda x: x[0]),
         "time": time.time()
     }
 
@@ -144,9 +179,12 @@ def fetch_nobitex():
     books = {}
 
     if isinstance(data, dict):
-        for symbol, ob in data.items():
-            if isinstance(ob, dict):
-                add_book(books, symbol, ob)
+        root = data.get("data", data)
+
+        if isinstance(root, dict):
+            for symbol, orderbook in root.items():
+                if isinstance(orderbook, dict):
+                    add_book(books, symbol, orderbook)
 
     return books
 
@@ -158,13 +196,16 @@ def fetch_wallex():
         "https://api.wallex.ir/v2/depth/all"
     )
 
-    root = data.get("result", data) if isinstance(data, dict) else {}
     books = {}
+    root = data
+
+    if isinstance(data, dict):
+        root = data.get("result", data)
 
     if isinstance(root, dict):
-        for symbol, ob in root.items():
-            if isinstance(ob, dict):
-                add_book(books, symbol, ob)
+        for symbol, orderbook in root.items():
+            if isinstance(orderbook, dict):
+                add_book(books, symbol, orderbook)
 
     return books
 
@@ -193,6 +234,7 @@ def fetch_bitpin():
             "currency1",
             row.get("base_currency", row.get("baseAsset"))
         )
+
         quote = row.get(
             "currency2",
             row.get("quote_currency", row.get("quoteAsset"))
@@ -227,8 +269,8 @@ def fetch_bitpin():
 
         for future in as_completed(futures):
             try:
-                symbol, base, quote, data = future.result()
-                add_book(books, symbol, data, base, quote)
+                symbol, base, quote, orderbook = future.result()
+                add_book(books, symbol, orderbook, base, quote)
             except Exception:
                 continue
 
@@ -238,11 +280,19 @@ def fetch_bitpin():
 # ---------------- TABDEAL ----------------
 
 def fetch_tabdeal():
+    # مسیر خواندنی رسمی اطلاعات بازار
     info = get_json(
-        "https://api1.tabdeal.org/api/v1/exchangeInfo"
+        "https://api1.tabdeal.org/r/api/v1/exchangeInfo"
     )
 
+    if isinstance(info, dict):
+        info = info.get("data", info)
+
     symbols = info.get("symbols", []) if isinstance(info, dict) else []
+
+    if not isinstance(symbols, list):
+        return {}
+
     markets = []
 
     for item in symbols:
@@ -270,12 +320,16 @@ def fetch_tabdeal():
     def fetch_one(item):
         symbol, base, quote = item
 
-        data = get_json(
+        # مسیر خواندنی دفتر سفارش تبدیل
+        orderbook = get_json(
             "https://api1.tabdeal.org/r/api/v1/depth",
-            params={"symbol": symbol, "limit": 100}
+            params={
+                "symbol": symbol,
+                "limit": 100
+            }
         )
 
-        return symbol, base, quote, data
+        return symbol, base, quote, orderbook
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = [
@@ -285,8 +339,8 @@ def fetch_tabdeal():
 
         for future in as_completed(futures):
             try:
-                symbol, base, quote, data = future.result()
-                add_book(books, symbol, data, base, quote)
+                symbol, base, quote, orderbook = future.result()
+                add_book(books, symbol, orderbook, base, quote)
             except Exception:
                 continue
 
@@ -300,23 +354,26 @@ def fetch_exir():
         "https://api.exir.io/v2/orderbooks"
     )
 
-    root = data.get("data", data) if isinstance(data, dict) else {}
+    root = data.get("data", data) if isinstance(data, dict) else data
     books = {}
 
     if isinstance(root, dict):
-        for symbol, ob in root.items():
-            if isinstance(ob, dict):
-                add_book(books, symbol, ob)
+        for symbol, orderbook in root.items():
+            if isinstance(orderbook, dict):
+                add_book(books, symbol, orderbook)
 
     elif isinstance(root, list):
-        for ob in root:
-            if not isinstance(ob, dict):
+        for orderbook in root:
+            if not isinstance(orderbook, dict):
                 continue
 
-            symbol = ob.get("symbol", ob.get("market", ""))
+            symbol = orderbook.get(
+                "symbol",
+                orderbook.get("market", "")
+            )
 
             if symbol:
-                add_book(books, symbol, ob)
+                add_book(books, symbol, orderbook)
 
     return books
 
@@ -334,6 +391,9 @@ FETCHERS = {
 
 def convert(book, asset, amount, fee):
     base, quote = book["pair"]
+
+    if amount <= 0:
+        return None
 
     # فروش دارایی پایه با سفارش‌های خرید
     if asset == base:
@@ -356,8 +416,9 @@ def convert(book, asset, amount, fee):
         received = 0.0
 
         for price, qty in book["asks"]:
-            cost = price * qty
-            spend = min(remaining, cost)
+            available_cost = price * qty
+            spend = min(remaining, available_cost)
+
             received += spend / price
             remaining -= spend
 
@@ -395,7 +456,7 @@ def scan_triangles(raw_books, start_asset, capital, fee):
                 if asset_back != start_asset:
                     continue
 
-                # هر ترتیب مسیر فقط یک بار محاسبه شود
+                # مسیر معکوس جداگانه بررسی می‌شود
                 key = (asset_b, asset_c)
 
                 if key in seen:
@@ -427,6 +488,7 @@ def scan_triangles(raw_books, start_asset, capital, fee):
                 profit = final_amount - capital
 
                 results.append({
+                    "دارایی شروع": start_asset,
                     "مسیر": (
                         f"{start_asset} → {asset_b} → "
                         f"{asset_c} → {start_asset}"
@@ -439,7 +501,7 @@ def scan_triangles(raw_books, start_asset, capital, fee):
 
     return sorted(
         results,
-        key=lambda x: x["درصد سود"],
+        key=lambda item: item["درصد سود"],
         reverse=True
     )
 
@@ -451,7 +513,7 @@ st.sidebar.header("تنظیمات")
 selected = st.sidebar.multiselect(
     "انتخاب صرافی‌ها",
     list(FETCHERS.keys()),
-    default=["نوبیتکس"]
+    default=list(FETCHERS.keys())
 )
 
 fee_percent = st.sidebar.number_input(
@@ -462,16 +524,18 @@ fee_percent = st.sidebar.number_input(
     step=0.05
 )
 
-start_asset = st.sidebar.text_input(
-    "دارایی شروع",
-    value="IRT"
-).strip().upper()
-
-capital = st.sidebar.number_input(
-    "سرمایه اولیه",
-    min_value=0.000001,
+capital_irt = st.sidebar.number_input(
+    "سرمایه اولیه به تومان (IRT)",
+    min_value=1.0,
     value=10000000.0,
-    step=100000.0
+    step=1000000.0
+)
+
+capital_usdt = st.sidebar.number_input(
+    "سرمایه اولیه به تتر (USDT)",
+    min_value=0.01,
+    value=100.0,
+    step=10.0
 )
 
 minimum_profit = st.sidebar.number_input(
@@ -483,13 +547,14 @@ minimum_profit = st.sidebar.number_input(
 )
 
 st.warning(
-    "این اسکنر فقط فرصت احتمالی را نمایش می‌دهد. "
+    "این برنامه فقط فرصت احتمالی را نمایش می‌دهد. "
     "هیچ معامله یا انتقالی انجام نمی‌شود."
 )
 
 st.info(
-    "کارمزد واقعی، حداقل سفارش، دقت مقدار، "
-    "لغزش قیمت و تأخیر داده ممکن است نتیجه را تغییر دهند."
+    "محاسبات با قیمت‌های دفتر سفارش انجام می‌شوند؛ "
+    "کارمزد واقعی، حداقل سفارش، دقت مقدار، لغزش و تأخیر داده "
+    "ممکن است نتیجه واقعی را تغییر دهند."
 )
 
 
@@ -503,6 +568,11 @@ if st.button("شروع اسکن", type="primary"):
     else:
         all_results = []
         fee = fee_percent / 100
+
+        start_options = [
+            ("IRT", capital_irt),
+            ("USDT", capital_usdt)
+        ]
 
         for exchange in selected:
 
@@ -521,16 +591,18 @@ if st.button("شروع اسکن", type="primary"):
                     )
                     continue
 
-                results = scan_triangles(
-                    books,
-                    start_asset,
-                    capital,
-                    fee
-                )
+                for start_asset, capital in start_options:
 
-                for result in results:
-                    result["صرافی"] = exchange
-                    all_results.append(result)
+                    results = scan_triangles(
+                        books,
+                        start_asset,
+                        capital,
+                        fee
+                    )
+
+                    for result in results:
+                        result["صرافی"] = exchange
+                        all_results.append(result)
 
             except requests.exceptions.Timeout:
                 st.error(f"{exchange}: زمان پاسخ API تمام شد.")
@@ -551,31 +623,60 @@ if st.button("شروع اسکن", type="primary"):
         ]
 
         filtered.sort(
-            key=lambda x: x["درصد سود"],
+            key=lambda item: item["درصد سود"],
             reverse=True
         )
 
         st.subheader("نتایج آربیتراژ مثلثی")
 
-        if filtered:
+        irt_results = [
+            item for item in filtered
+            if item["دارایی شروع"] == "IRT"
+        ]
+
+        usdt_results = [
+            item for item in filtered
+            if item["دارایی شروع"] == "USDT"
+        ]
+
+        st.markdown("### فرصت‌های شروع با تومان")
+
+        if irt_results:
             st.dataframe(
-                filtered,
+                irt_results,
                 use_container_width=True,
                 hide_index=True
             )
-
         else:
-            st.warning(
-                "فرصت سوددهی با تنظیمات فعلی پیدا نشد "
-                "یا عمق دفتر سفارش برای تکمیل مسیر کافی نبود."
+            st.info(
+                "در حال حاضر مسیر سودده با شروع تومان پیدا نشد."
             )
+
+        st.markdown("### فرصت‌های شروع با تتر")
+
+        if usdt_results:
+            st.dataframe(
+                usdt_results,
+                use_container_width=True,
+                hide_index=True
+            )
+        else:
+            st.info(
+                "در حال حاضر مسیر سودده با شروع تتر پیدا نشد."
+            )
+
+        st.caption(
+            "فقط مسیرهای داخل یک صرافی محاسبه شده‌اند؛ "
+            "هیچ مسیر بین دو صرافی ساخته نمی‌شود."
+        )
 
 else:
     st.write(
-        "صرافی‌ها و تنظیمات را انتخاب کن و روی شروع اسکن بزن."
+        "صرافی‌ها و سرمایه را تنظیم کن و روی شروع اسکن بزن."
     )
 
 st.caption(
-    "نتایج تخمینی هستند. وضعیت شبکه انتقال، حداقل سفارش، "
-    "دقت مقدار و لغزش قیمت ممکن است در محاسبه کامل پوشش داده نشده باشند."
+    "نتایج تخمینی هستند و سود تضمین‌شده نیست. "
+    "حداقل سفارش، دقت مقدار، کارمزد واقعی، لغزش قیمت و "
+    "تأخیر دفتر سفارش باید پیش از هر تصمیم بررسی شوند."
 )
